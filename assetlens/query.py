@@ -13,10 +13,12 @@ from .store import NotFound, add_project
 __all__ = [
     "add_project", "scan_project", "list_projects", "resolve_project", "find_unused",
     "find_duplicates", "largest_assets", "who_references", "deps", "asset_summary",
-    "export_dataset",
+    "export_dataset", "search_assets",
 ]
 
 _FIELDS = "path, type, size_bytes, guid"
+_EXCLUDED_REASONS = ("editor_script", "resources_dynamic", "scene_root")
+UNUSED_REASONS = (*_EXCLUDED_REASONS, "no_incoming_ref")
 
 
 def _snapshot(operation):
@@ -70,17 +72,62 @@ def _scanned(conn, project):
     return row["scanned_at"]
 
 
+def _check_type(asset_type):
+    if asset_type is not None and asset_type not in ASSET_TYPES:
+        raise ValueError("Unknown asset type. Choose from " + ", ".join(sorted(ASSET_TYPES)))
+
+
 @_snapshot
-def find_unused(conn, project, type=None, limit=100, offset=0):
+def find_unused(conn, project, type=None, limit=100, offset=0, *, reason=None, include_all=False):
     _scanned(conn, project)
-    sql = f"SELECT {_FIELDS} FROM assets WHERE project = ? AND guid IS NOT NULL AND refs_in = 0"
-    params = [project]
-    if type is not None:
-        if type not in ASSET_TYPES:
-            raise ValueError("Unknown asset type. Choose from " + ", ".join(sorted(ASSET_TYPES)))
-        sql += " AND type = ?"
-        params.append(type)
-    return {"project": project, **_page(conn, sql + " ORDER BY path", params, limit, offset)}
+    _check_type(type)
+    if reason is not None and reason not in UNUSED_REASONS:
+        raise ValueError("Unknown unused reason. Choose from " + ", ".join(UNUSED_REASONS))
+
+    # Prefix the relative path so the same segment test handles root and nested folders.
+    classified = f"""
+        WITH unused AS (
+            SELECT {_FIELDS}, CASE
+                WHEN instr('/' || lower(path), '/editor/') > 0 THEN 'editor_script'
+                WHEN instr('/' || lower(path), '/resources/') > 0 THEN 'resources_dynamic'
+                WHEN lower(substr(path, -6)) = '.unity' THEN 'scene_root'
+                ELSE 'no_incoming_ref'
+            END AS reason
+            FROM assets WHERE project = ? AND guid IS NOT NULL AND refs_in = 0
+                AND (? IS NULL OR type = ?)
+        )
+    """
+    params = (project, type, type)
+    excluded = {}
+    if reason is None and not include_all:
+        counts = conn.execute(
+            classified + "SELECT reason, COUNT(*) FROM unused WHERE reason != 'no_incoming_ref' GROUP BY reason",
+            params,
+        )
+        excluded = dict.fromkeys(_EXCLUDED_REASONS, 0)
+        excluded.update(counts)
+        reason = "no_incoming_ref"
+
+    sql = classified + "SELECT * FROM unused WHERE (? IS NULL OR reason = ?) ORDER BY path"
+    page = _page(conn, sql, (*params, reason, reason), limit, offset)
+    return {"project": project, **page, "excluded": excluded}
+
+
+@_snapshot
+def search_assets(conn, project, query, type=None, limit=100, offset=0):
+    _scanned(conn, project)
+    _check_type(type)
+    pattern = query.replace("\\", "/").casefold()
+    if "*" in pattern or "?" in pattern:
+        match = "casefold(path) GLOB ?"
+    else:
+        match = "instr(casefold(path), ?) > 0"
+    sql = f"""
+        SELECT {_FIELDS}, refs_in, refs_out FROM assets
+        WHERE project = ? AND (? IS NULL OR type = ?) AND {match}
+        ORDER BY path
+    """
+    return {"project": project, **_page(conn, sql, (project, type, type, pattern), limit, offset)}
 
 
 @_snapshot

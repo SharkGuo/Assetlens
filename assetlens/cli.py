@@ -50,10 +50,16 @@ def build_parser(json_help=False):
     reports = add(commands, "report").add_subparsers(dest="report", required=True)
     unused = add(reports, "unused")
     unused.add_argument("--type")
+    unused.add_argument("--reason", choices=query.UNUSED_REASONS)
+    unused.add_argument("--include-all", action="store_true", help="include all zero-incoming-reference categories")
     page(unused)
     page(add(reports, "duplicates"))
     page(add(reports, "largest"), "-n", 10)
     add(reports, "summary")
+    search = add(commands, "search", help="search asset paths by substring or glob")
+    search.add_argument("query")
+    search.add_argument("--type")
+    page(search)
     for name in ("refs", "deps"):
         lookup = add(commands, name)
         lookup.add_argument("asset", help="Assets-relative path or GUID")
@@ -83,9 +89,13 @@ def dispatch(conn, args):
             return {"count": len(scans), "items": scans}
         return query.scan_project(conn, args.target or query.resolve_project(conn, project))
     project = query.resolve_project(conn, project)
+    if args.command == "search":
+        return query.search_assets(conn, project, args.query, args.type, args.limit, args.offset)
     if args.command == "report":
         if args.report == "unused":
-            return query.find_unused(conn, project, args.type, args.limit, args.offset)
+            return query.find_unused(
+                conn, project, args.type, args.limit, args.offset, reason=args.reason, include_all=args.include_all,
+            )
         if args.report == "duplicates":
             return query.find_duplicates(conn, project, args.limit, args.offset)
         if args.report == "largest":
